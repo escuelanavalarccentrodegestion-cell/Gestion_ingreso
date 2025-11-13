@@ -1,0 +1,16 @@
+#root {
+  width: 100%;
+  min-height: 100vh;
+}
+
+.loading-container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+}
+
+.loading-spinner {
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 1.2rem;
+}
