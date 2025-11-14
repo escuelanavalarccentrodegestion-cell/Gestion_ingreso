@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react';
 import { api, authStorage } from '../services/api';
 import './Dashboard.css';
 
+const API_URL = 'http://localhost:8000';
+
 function Dashboard({ user, token, onLogout }) {
   const [users, setUsers] = useState([]);
   const [pendingUsers, setPendingUsers] = useState([]);
@@ -20,6 +22,10 @@ function Dashboard({ user, token, onLogout }) {
   const [filtroEstado, setFiltroEstado] = useState('');
   const [codigoIngreso, setCodigoIngreso] = useState('');
   const [showCodigoForm, setShowCodigoForm] = useState(false);
+  const [documentoUrls, setDocumentoUrls] = useState({});
+  const [selectedUser, setSelectedUser] = useState(null);
+  const [showUserDetail, setShowUserDetail] = useState(false);
+  const [userDetailDocumentoUrl, setUserDetailDocumentoUrl] = useState(null);
 
   useEffect(() => {
     checkUserRole();
@@ -100,7 +106,7 @@ function Dashboard({ user, token, onLogout }) {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch('http://64.227.83.65:8000/users', {
+      const response = await fetch('http://localhost:8000/users', {
         headers: {
           'Authorization': `Bearer ${token}`,
         },
@@ -111,7 +117,19 @@ function Dashboard({ user, token, onLogout }) {
       }
 
       const data = await response.json();
-      setUsers(data.users.filter(u => u.status === 'aprobado'));
+      // Mostrar todos los usuarios aprobados (incluyendo eliminados para ver su estado)
+      // Normalizar is_deleted a booleano para asegurar consistencia
+      const usersNormalized = data.users.map(u => ({
+        ...u,
+        is_deleted: u.is_deleted === true || u.is_deleted === 1 || u.is_deleted === "1" || u.is_deleted === "true"
+      }));
+      // Debug: verificar documento_path
+      console.log('Usuarios cargados con documento_path:', usersNormalized.map(u => ({
+        cedula: u.cedula,
+        nombre: u.full_name,
+        documento_path: u.documento_path
+      })));
+      setUsers(usersNormalized.filter(u => u.status === 'aprobado'));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -123,8 +141,29 @@ function Dashboard({ user, token, onLogout }) {
     try {
       const data = await api.getPendingUsers(token);
       setPendingUsers(data.users);
+      
+      // Cargar URLs de documentos para usuarios con documento_path
+      const urls = {};
+      for (const user of data.users) {
+        if (user.documento_path) {
+          try {
+            const response = await fetch(`${API_URL}/users/documento/${user.cedula}`, {
+              headers: {
+                'Authorization': `Bearer ${token}`,
+              },
+            });
+            if (response.ok) {
+              const blob = await response.blob();
+              urls[user.cedula] = URL.createObjectURL(blob);
+            }
+          } catch (err) {
+            // Error silencioso al cargar documento
+          }
+        }
+      }
+      setDocumentoUrls(urls);
     } catch (err) {
-      console.error('Error loading pending users:', err);
+      setError('Error al cargar usuarios pendientes');
     }
   };
 
@@ -144,14 +183,11 @@ function Dashboard({ user, token, onLogout }) {
     try {
       setError('');
       setSuccess('');
-      console.log('Actualizando rol:', { cedula, nuevoRol });
-      const result = await api.updateUserRole(token, cedula, nuevoRol);
-      console.log('Rol actualizado:', result);
+      await api.updateUserRole(token, cedula, nuevoRol);
       setSuccess(`Rol actualizado a ${nuevoRol} exitosamente`);
       setTimeout(() => setSuccess(''), 3000);
       loadUsers(); // Recargar usuarios para reflejar el cambio
     } catch (err) {
-      console.error('Error al actualizar rol:', err);
       setError(err.message || 'Error al actualizar el rol');
       setTimeout(() => setError(''), 5000);
     }
@@ -170,9 +206,40 @@ function Dashboard({ user, token, onLogout }) {
       setTimeout(() => setSuccess(''), 3000);
       loadUsers(); // Recargar usuarios para reflejar el cambio
     } catch (err) {
-      console.error('Error al eliminar usuario:', err);
       setError(err.message || 'Error al eliminar el usuario');
       setTimeout(() => setError(''), 5000);
+    }
+  };
+
+  const handleShowUserDetail = async (user) => {
+    setSelectedUser(user);
+    setShowUserDetail(true);
+    setUserDetailDocumentoUrl(null);
+    
+    // Cargar documento si existe
+    if (user.documento_path) {
+      try {
+        const response = await fetch(`${API_URL}/users/documento/${user.cedula}`, {
+          headers: {
+            'Authorization': `Bearer ${token}`,
+          },
+        });
+        if (response.ok) {
+          const blob = await response.blob();
+          setUserDetailDocumentoUrl(URL.createObjectURL(blob));
+        }
+      } catch (err) {
+        console.error('Error al cargar documento:', err);
+      }
+    }
+  };
+
+  const handleCloseUserDetail = () => {
+    setShowUserDetail(false);
+    setSelectedUser(null);
+    if (userDetailDocumentoUrl) {
+      URL.revokeObjectURL(userDetailDocumentoUrl);
+      setUserDetailDocumentoUrl(null);
     }
   };
 
@@ -181,16 +248,6 @@ function Dashboard({ user, token, onLogout }) {
       const data = await api.getMisSolicitudes(token);
       const solicitudesData = data.solicitudes || [];
       setSolicitudes(solicitudesData);
-      console.log('=== CARGANDO SOLICITUDES DEL USUARIO ===');
-      console.log('Solicitudes cargadas:', solicitudesData);
-      // Debug: verificar si hay solicitudes aprobadas con código
-      const conCodigo = solicitudesData.filter(s => 
-        s.estado === 'aprobada' && s.codigo_acceso
-      );
-      console.log('Solicitudes aprobadas con código:', conCodigo);
-      if (conCodigo.length > 0) {
-        console.log('Código encontrado:', conCodigo[0].codigo_acceso);
-      }
       return data;
     } catch (err) {
       setError(err.message);
@@ -353,11 +410,17 @@ function Dashboard({ user, token, onLogout }) {
                       id="codigo-ingreso"
                       type="text"
                       value={codigoIngreso}
-                      onChange={(e) => setCodigoIngreso(e.target.value.toUpperCase())}
-                      placeholder="Ingrese el código de acceso"
+                      onChange={(e) => {
+                        const value = e.target.value.replace(/\D/g, ''); // Solo números
+                        if (value.length <= 4) {
+                          setCodigoIngreso(value);
+                        }
+                      }}
+                      placeholder="Ingrese código de 4 dígitos"
                       className="filtro-input"
                       required
-                      maxLength={8}
+                      maxLength={4}
+                      pattern="[0-9]{4}"
                       style={{fontFamily: 'Courier New, monospace', letterSpacing: '0.2em', textAlign: 'center', fontSize: '1.2rem', fontWeight: 'bold'}}
                     />
                   </div>
@@ -379,17 +442,162 @@ function Dashboard({ user, token, onLogout }) {
                       <div className="user-avatar">
                         {u.full_name.charAt(0).toUpperCase()}
                       </div>
-                      <div className="user-info">
+                      <div className="user-info" style={{flex: 1}}>
                         <h3>{u.full_name}</h3>
                         <p>Cédula: {u.cedula}</p>
                         {u.rol && <p className="user-role"><strong>Rol:</strong> {u.rol}</p>}
+                        {u.documento_path ? (
+                          <div className="documento-preview" style={{
+                            marginTop: '15px',
+                            padding: '10px',
+                            backgroundColor: '#f8f9fa',
+                            borderRadius: '8px',
+                            border: '2px solid #007bff'
+                          }}>
+                            <p style={{margin: '0 0 10px 0', fontWeight: 'bold', color: '#213547', fontSize: '14px', textAlign: 'center'}}>
+                              📄 Documento de Identidad:
+                            </p>
+                            <div style={{display: 'flex', flexDirection: 'column', gap: '10px'}}>
+                              {documentoUrls[u.cedula] ? (
+                                <>
+                                  <div style={{
+                                    display: 'flex',
+                                    justifyContent: 'center',
+                                    alignItems: 'center',
+                                    backgroundColor: 'white',
+                                    padding: '8px',
+                                    borderRadius: '6px',
+                                    border: '2px solid #007bff',
+                                    width: '150px',
+                                    height: '150px',
+                                    margin: '0 auto'
+                                  }}>
+                                    <img 
+                                      src={documentoUrls[u.cedula]}
+                                      alt={`Documento de ${u.full_name}`}
+                                      style={{
+                                        width: '100%',
+                                        height: '100%',
+                                        borderRadius: '4px',
+                                        cursor: 'pointer',
+                                        objectFit: 'contain',
+                                        boxShadow: '0 2px 8px rgba(0,0,0,0.15)'
+                                      }}
+                                      onClick={() => window.open(documentoUrls[u.cedula], '_blank')}
+                                      onError={(e) => {
+                                        // Si es PDF o hay error, mostrar mensaje
+                                        e.target.style.display = 'none';
+                                        const parent = e.target.parentElement;
+                                        if (parent && !parent.querySelector('.pdf-message')) {
+                                          const pdfDiv = document.createElement('div');
+                                          pdfDiv.className = 'pdf-message';
+                                          pdfDiv.style.cssText = 'text-align: center; padding: 10px; display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100%;';
+                                          pdfDiv.innerHTML = `
+                                            <p style="font-size: 32px; margin: 0;">📄</p>
+                                            <p style="margin: 5px 0 0 0; color: #666; font-weight: bold; font-size: 12px;">PDF</p>
+                                          `;
+                                          parent.appendChild(pdfDiv);
+                                        }
+                                      }}
+                                    />
+                                  </div>
+                                  <div style={{display: 'flex', gap: '10px', justifyContent: 'center', flexDirection: 'column', alignItems: 'center'}}>
+                                    <a 
+                                      href={documentoUrls[u.cedula]}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      style={{
+                                        padding: '10px 20px',
+                                        backgroundColor: '#007bff',
+                                        color: 'white',
+                                        textDecoration: 'none',
+                                        borderRadius: '6px',
+                                        fontSize: '14px',
+                                        fontWeight: '600',
+                                        display: 'inline-block',
+                                        transition: 'all 0.2s',
+                                        boxShadow: '0 2px 4px rgba(0,123,255,0.3)',
+                                        marginBottom: '10px'
+                                      }}
+                                      onMouseOver={(e) => {
+                                        e.target.style.backgroundColor = '#0056b3';
+                                        e.target.style.transform = 'translateY(-2px)';
+                                        e.target.style.boxShadow = '0 4px 8px rgba(0,123,255,0.4)';
+                                      }}
+                                      onMouseOut={(e) => {
+                                        e.target.style.backgroundColor = '#007bff';
+                                        e.target.style.transform = 'translateY(0)';
+                                        e.target.style.boxShadow = '0 2px 4px rgba(0,123,255,0.3)';
+                                      }}
+                                    >
+                                      👁️ Ver Documento Completo
+                                    </a>
+                                    <div style={{display: 'flex', gap: '10px', justifyContent: 'center', width: '100%'}}>
+                                      <button
+                                        onClick={() => handleApprove(u.cedula)}
+                                        className="approve-button"
+                                        style={{flex: 1}}
+                                      >
+                                        Aprobar
+                                      </button>
+                                    </div>
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div style={{
+                                    textAlign: 'center',
+                                    padding: '20px',
+                                    color: '#666',
+                                    backgroundColor: 'white',
+                                    borderRadius: '6px',
+                                    border: '1px dashed #ccc',
+                                    width: '150px',
+                                    height: '150px',
+                                    margin: '0 auto',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    justifyContent: 'center',
+                                    alignItems: 'center'
+                                  }}>
+                                    <p style={{margin: 0, fontSize: '12px'}}>⏳ Cargando...</p>
+                                  </div>
+                                  <div style={{display: 'flex', gap: '10px', justifyContent: 'center', width: '100%', marginTop: '10px'}}>
+                                    <button
+                                      onClick={() => handleApprove(u.cedula)}
+                                      className="approve-button"
+                                      style={{flex: 1}}
+                                    >
+                                      Aprobar
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div style={{
+                            marginTop: '15px',
+                            padding: '10px',
+                            backgroundColor: '#fff3cd',
+                            borderRadius: '8px',
+                            border: '1px solid #ffc107',
+                            color: '#856404',
+                            fontSize: '14px'
+                          }}>
+                            ⚠️ Este usuario no ha subido documento
+                            <div style={{display: 'flex', gap: '10px', justifyContent: 'center', width: '100%', marginTop: '10px'}}>
+                              <button
+                                onClick={() => handleApprove(u.cedula)}
+                                className="approve-button"
+                                style={{flex: 1}}
+                              >
+                                Aprobar
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
-                      <button
-                        onClick={() => handleApprove(u.cedula)}
-                        className="approve-button"
-                      >
-                        Aprobar
-                      </button>
                     </div>
                   ))}
                 </div>
@@ -562,6 +770,7 @@ function Dashboard({ user, token, onLogout }) {
                           <th>Cédula</th>
                           <th>Rol</th>
                           <th>Estado</th>
+                          <th>Activo</th>
                           <th>Acciones</th>
                         </tr>
                       </thead>
@@ -579,17 +788,42 @@ function Dashboard({ user, token, onLogout }) {
                               <span className="status-badge status-approved">Aprobado</span>
                             </td>
                             <td>
+                              {(u.is_deleted === true || u.is_deleted === 1 || u.is_deleted === "1" || u.is_deleted === "true") ? (
+                                <span className="status-badge status-rejected">Eliminado</span>
+                              ) : (
+                                <span className="status-badge status-approved">Activo</span>
+                              )}
+                            </td>
+                            <td>
                               <div className="table-actions">
+                                <button
+                                  onClick={() => handleShowUserDetail(u)}
+                                  className="detail-button-small"
+                                  title="Ver detalle"
+                                  style={{
+                                    padding: '5px 10px',
+                                    marginRight: '5px',
+                                    backgroundColor: '#007bff',
+                                    color: 'white',
+                                    border: 'none',
+                                    borderRadius: '4px',
+                                    cursor: 'pointer',
+                                    fontSize: '12px'
+                                  }}
+                                >
+                                  👁️ Detalle
+                                </button>
                                 <select
                                   value={u.rol || 'usuario'}
                                   onChange={(e) => handleUpdateRole(u.cedula, e.target.value)}
                                   className="role-select-table"
+                                  disabled={u.is_deleted}
                                 >
                                   <option value="usuario">Usuario</option>
                                   <option value="validador">Validador</option>
                                   <option value="admin">Admin</option>
                                 </select>
-                                {u.cedula !== '1234567890' && (
+                                {u.cedula !== '1234567890' && !u.is_deleted && (
                                   <button
                                     onClick={() => handleDeleteUser(u.cedula)}
                                     className="delete-button-small"
@@ -673,11 +907,17 @@ function Dashboard({ user, token, onLogout }) {
                       id="codigo-ingreso-val"
                       type="text"
                       value={codigoIngreso}
-                      onChange={(e) => setCodigoIngreso(e.target.value.toUpperCase())}
-                      placeholder="Ingrese el código de acceso"
+                      onChange={(e) => {
+                        const value = e.target.value.replace(/\D/g, ''); // Solo números
+                        if (value.length <= 4) {
+                          setCodigoIngreso(value);
+                        }
+                      }}
+                      placeholder="Ingrese código de 4 dígitos"
                       className="filtro-input"
                       required
-                      maxLength={8}
+                      maxLength={4}
+                      pattern="[0-9]{4}"
                       style={{fontFamily: 'Courier New, monospace', letterSpacing: '0.2em', textAlign: 'center', fontSize: '1.2rem', fontWeight: 'bold'}}
                     />
                   </div>
@@ -1062,6 +1302,188 @@ function Dashboard({ user, token, onLogout }) {
           </>
         )}
       </div>
+
+      {/* Modal de Detalle de Usuario */}
+      {showUserDetail && selectedUser && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.5)',
+          display: 'flex',
+          justifyContent: 'center',
+          alignItems: 'center',
+          zIndex: 1000
+        }} onClick={handleCloseUserDetail}>
+          <div style={{
+            backgroundColor: 'white',
+            borderRadius: '12px',
+            padding: '30px',
+            maxWidth: '600px',
+            width: '90%',
+            maxHeight: '90vh',
+            overflow: 'auto',
+            boxShadow: '0 4px 20px rgba(0, 0, 0, 0.3)'
+          }} onClick={(e) => e.stopPropagation()}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '20px',
+              borderBottom: '2px solid #007bff',
+              paddingBottom: '15px'
+            }}>
+              <h2 style={{margin: 0, color: '#213547'}}>Detalle del Usuario</h2>
+              <button
+                onClick={handleCloseUserDetail}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  fontSize: '24px',
+                  cursor: 'pointer',
+                  color: '#666',
+                  padding: '0',
+                  width: '30px',
+                  height: '30px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{marginBottom: '20px'}}>
+              <h3 style={{margin: '0 0 10px 0', color: '#213547'}}>Información Personal</h3>
+              <div style={{
+                backgroundColor: '#f8f9fa',
+                padding: '15px',
+                borderRadius: '8px',
+                marginBottom: '15px'
+              }}>
+                <p style={{margin: '8px 0'}}><strong>Nombre:</strong> {selectedUser.full_name}</p>
+                <p style={{margin: '8px 0'}}><strong>Cédula:</strong> {selectedUser.cedula}</p>
+                <p style={{margin: '8px 0'}}>
+                  <strong>Rol:</strong>{' '}
+                  <span className={`role-badge role-${selectedUser.rol || 'usuario'}`}>
+                    {selectedUser.rol || 'usuario'}
+                  </span>
+                </p>
+                <p style={{margin: '8px 0'}}>
+                  <strong>Estado:</strong>{' '}
+                  <span className="status-badge status-approved">Aprobado</span>
+                </p>
+                <p style={{margin: '8px 0'}}>
+                  <strong>Activo:</strong>{' '}
+                  {(selectedUser.is_deleted === true || selectedUser.is_deleted === 1 || selectedUser.is_deleted === "1" || selectedUser.is_deleted === "true") ? (
+                    <span className="status-badge status-rejected">Eliminado</span>
+                  ) : (
+                    <span className="status-badge status-approved">Activo</span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <h3 style={{margin: '0 0 10px 0', color: '#213547'}}>Documento de Identidad</h3>
+              {selectedUser.documento_path ? (
+                <div style={{
+                  backgroundColor: '#f8f9fa',
+                  padding: '15px',
+                  borderRadius: '8px',
+                  border: '2px solid #007bff'
+                }}>
+                  {userDetailDocumentoUrl ? (
+                    <>
+                      <div style={{
+                        display: 'flex',
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor: 'white',
+                        padding: '15px',
+                        borderRadius: '6px',
+                        border: '2px solid #007bff',
+                        marginBottom: '15px',
+                        minHeight: '300px'
+                      }}>
+                        <img
+                          src={userDetailDocumentoUrl}
+                          alt={`Documento de ${selectedUser.full_name}`}
+                          style={{
+                            maxWidth: '100%',
+                            maxHeight: '400px',
+                            borderRadius: '4px',
+                            cursor: 'pointer',
+                            objectFit: 'contain',
+                            boxShadow: '0 2px 8px rgba(0,0,0,0.15)'
+                          }}
+                          onClick={() => window.open(userDetailDocumentoUrl, '_blank')}
+                          onError={(e) => {
+                            e.target.style.display = 'none';
+                            const parent = e.target.parentElement;
+                            if (parent && !parent.querySelector('.pdf-message')) {
+                              const pdfDiv = document.createElement('div');
+                              pdfDiv.className = 'pdf-message';
+                              pdfDiv.style.cssText = 'text-align: center; padding: 20px; display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100%;';
+                              pdfDiv.innerHTML = `
+                                <p style="font-size: 48px; margin: 0;">📄</p>
+                                <p style="margin: 10px 0 0 0; color: #666; font-weight: bold;">Documento PDF</p>
+                                <p style="margin: 5px 0 0 0; color: #999; font-size: 12px;">Haz clic en el botón para ver</p>
+                              `;
+                              parent.appendChild(pdfDiv);
+                            }
+                          }}
+                        />
+                      </div>
+                      <div style={{display: 'flex', justifyContent: 'center'}}>
+                        <a
+                          href={userDetailDocumentoUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{
+                            padding: '10px 20px',
+                            backgroundColor: '#007bff',
+                            color: 'white',
+                            textDecoration: 'none',
+                            borderRadius: '6px',
+                            fontSize: '14px',
+                            fontWeight: '600',
+                            display: 'inline-block'
+                          }}
+                        >
+                          👁️ Ver Documento Completo
+                        </a>
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{
+                      textAlign: 'center',
+                      padding: '30px',
+                      color: '#666'
+                    }}>
+                      <p>⏳ Cargando documento...</p>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{
+                  backgroundColor: '#fff3cd',
+                  padding: '15px',
+                  borderRadius: '8px',
+                  border: '1px solid #ffc107',
+                  color: '#856404',
+                  textAlign: 'center'
+                }}>
+                  ⚠️ Este usuario no ha subido documento
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -7,6 +7,7 @@ function Login({ onLoginSuccess }) {
   const [cedula, setCedula] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [documento, setDocumento] = useState(null);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [loading, setLoading] = useState(false);
@@ -24,13 +25,18 @@ function Login({ onLoginSuccess }) {
         const user = await api.getCurrentUser(response.access_token);
         onLoginSuccess(user, response.access_token);
       } else {
-        const response = await api.register(cedula, password, fullName);
+        if (!documento) {
+          setError('Por favor, sube una foto de tu documento');
+          return;
+        }
+        const response = await api.register(cedula, password, fullName, documento);
         // Usuario registrado exitosamente, mostrar mensaje y cambiar a login
         setError('');
         setIsLogin(true);
         setCedula('');
         setPassword('');
         setFullName('');
+        setDocumento(null);
         // Mostrar mensaje de éxito con información del estado
         if (response.status === 'pendiente') {
           setSuccess('✓ Registro exitoso. Tu cuenta está pendiente de aprobación por un administrador. Podrás iniciar sesión una vez que sea aprobada.');
@@ -53,17 +59,32 @@ function Login({ onLoginSuccess }) {
 
         <form onSubmit={handleSubmit}>
           {!isLogin && (
-            <div className="form-group">
-              <label htmlFor="fullName">Nombre Completo</label>
-              <input
-                id="fullName"
-                type="text"
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                required
-                placeholder="Ingresa tu nombre completo"
-              />
-            </div>
+            <>
+              <div className="form-group">
+                <label htmlFor="fullName">Nombre Completo</label>
+                <input
+                  id="fullName"
+                  type="text"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  required
+                  placeholder="Ingresa tu nombre completo"
+                />
+              </div>
+              <div className="form-group">
+                <label htmlFor="documento">Foto del Documento</label>
+                <input
+                  id="documento"
+                  type="file"
+                  accept="image/*,.pdf"
+                  onChange={(e) => setDocumento(e.target.files[0])}
+                  required
+                />
+                <small style={{display: 'block', marginTop: '5px', color: '#666'}}>
+                  Formatos aceptados: JPG, PNG, PDF (máximo 5MB)
+                </small>
+              </div>
+            </>
           )}
 
           <div className="form-group">

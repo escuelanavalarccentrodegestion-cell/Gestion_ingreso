@@ -1,4 +1,4 @@
-const API_URL = 'http://64.227.83.65:8000';
+const API_URL = 'http://localhost:8000';
 
 export const api = {
   async login(cedula, password) {
@@ -18,21 +18,38 @@ export const api = {
     return await response.json();
   },
 
-  async register(cedula, password, fullName) {
-    const response = await fetch(`${API_URL}/register`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ cedula, password, full_name: fullName }),
-    });
+  async register(cedula, password, fullName, documentoFile) {
+    try {
+      const formData = new FormData();
+      formData.append('cedula', cedula);
+      formData.append('password', password);
+      formData.append('full_name', fullName);
+      formData.append('documento', documentoFile);
 
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || 'Error al registrar usuario');
+      const response = await fetch(`${API_URL}/register`, {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        let errorMessage = 'Error al registrar usuario';
+        try {
+          const error = await response.json();
+          errorMessage = error.detail || errorMessage;
+        } catch (e) {
+          errorMessage = `Error ${response.status}: ${response.statusText}`;
+        }
+        throw new Error(errorMessage);
+      }
+
+      return await response.json();
+    } catch (error) {
+      // Si es un error de red, proporcionar un mensaje más claro
+      if (error.message === 'Failed to fetch' || error.name === 'TypeError' || error.message.includes('fetch')) {
+        throw new Error(`No se pudo conectar con el servidor en ${API_URL}. Verifica que el servidor esté corriendo y que la URL sea correcta.`);
+      }
+      throw error;
     }
-
-    return await response.json();
   },
 
   async getCurrentUser(token) {
@@ -205,25 +222,22 @@ export const api = {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({ detail: `Error ${response.status}: ${response.statusText}` }));
-        console.error('Error response:', errorData);
         throw new Error(errorData.detail || `Error al actualizar rol: ${response.status}`);
       }
 
       return await response.json();
     } catch (error) {
-      console.error('Error en updateUserRole:', error);
       throw error;
     }
   },
 
   async deleteUser(token, cedula) {
-    const response = await fetch(`${API_URL}/users`, {
+    const url = `${API_URL}/users?cedula=${encodeURIComponent(cedula)}`;
+    const response = await fetch(url, {
       method: 'DELETE',
       headers: {
         'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ cedula }),
     });
 
     if (!response.ok) {

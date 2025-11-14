@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException, Depends, status, Request
+from fastapi import FastAPI, HTTPException, Depends, status, Request, Query, File, UploadFile, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, FileResponse
+from starlette.requests import Request as StarletteRequest
 from pydantic import BaseModel
 from passlib.context import CryptContext
 from jose import JWTError, jwt
@@ -11,6 +12,8 @@ import sqlite3
 import uvicorn
 import uuid
 import secrets
+import os
+import shutil
 
 # Configuración
 SECRET_KEY = "tu_clave_secreta_muy_segura_cambiala_en_produccion"  # Cambia esto en producción
@@ -25,13 +28,18 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173", 
+        "http://localhost:5174",
         "http://localhost:3000", 
-        "http://127.0.0.1:5173", 
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
         "http://127.0.0.1:3000",
         "http://64.227.83.65",
         "http://64.227.83.65:80",
         "http://64.227.83.65:3000",
-        "http://64.227.83.65:5173"
+        "http://64.227.83.65:5173",
+        "http://64.227.83.65:5174",
+        "http://64.227.83.65:8080",
+        "http://64.227.83.65:5000"
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -43,7 +51,11 @@ security = HTTPBearer()
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # Configuración de base de datos
-DATABASE_FILE = "users.db"
+DATABASE_FILE = "api/users.db"
+
+# Configuración de archivos
+UPLOAD_DIR = "api/uploads/documentos"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 def get_db_connection():
@@ -67,7 +79,8 @@ def init_database():
             status TEXT NOT NULL DEFAULT 'pendiente',
             is_admin INTEGER NOT NULL DEFAULT 0,
             rol TEXT NOT NULL DEFAULT 'usuario',
-            is_deleted INTEGER NOT NULL DEFAULT 0
+            is_deleted INTEGER NOT NULL DEFAULT 0,
+            documento_path TEXT
         )
     """)
     
@@ -130,6 +143,10 @@ def init_database():
         cursor.execute("ALTER TABLE users ADD COLUMN is_deleted INTEGER DEFAULT 0")
         cursor.execute("UPDATE users SET is_deleted = 0 WHERE is_deleted IS NULL")
     
+    # Agregar columna documento_path si no existe
+    if 'documento_path' not in columns:
+        cursor.execute("ALTER TABLE users ADD COLUMN documento_path TEXT")
+    
     # Asegurar que usuarios existentes tengan valores correctos
     cursor.execute("UPDATE users SET status = 'aprobado' WHERE status IS NULL OR status = ''")
     cursor.execute("UPDATE users SET is_admin = 0 WHERE is_admin IS NULL")
@@ -142,7 +159,7 @@ def init_database():
 
 
 def get_user_by_cedula(cedula: str) -> Optional[dict]:
-    """Obtiene un usuario por su cédula"""
+    """Obtiene un usuario por su cédula (excluyendo usuarios eliminados)"""
     conn = get_db_connection()
     cursor = conn.cursor()
     
@@ -194,32 +211,8 @@ def get_user_by_cedula(cedula: str) -> Optional[dict]:
     return None
 
 
-def create_user(cedula: str, hashed_password: str, full_name: str, status: str = "pendiente", is_admin: bool = False, rol: str = "usuario"):
-    """Crea un nuevo usuario en la base de datos"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    # Verificar si la columna rol existe
-    cursor.execute("PRAGMA table_info(users)")
-    columns = [column[1] for column in cursor.fetchall()]
-    
-    if 'rol' in columns:
-        cursor.execute(
-            "INSERT INTO users (cedula, hashed_password, full_name, status, is_admin, rol) VALUES (?, ?, ?, ?, ?, ?)",
-            (cedula, hashed_password, full_name, status, 1 if is_admin else 0, rol)
-        )
-    else:
-        cursor.execute(
-            "INSERT INTO users (cedula, hashed_password, full_name, status, is_admin) VALUES (?, ?, ?, ?, ?)",
-            (cedula, hashed_password, full_name, status, 1 if is_admin else 0)
-        )
-    
-    conn.commit()
-    conn.close()
-
-
-def get_all_users() -> list:
-    """Obtiene todos los usuarios"""
+def get_user_by_cedula_including_deleted(cedula: str) -> Optional[dict]:
+    """Obtiene un usuario por su cédula (incluyendo usuarios eliminados)"""
     conn = get_db_connection()
     cursor = conn.cursor()
     
@@ -227,16 +220,157 @@ def get_all_users() -> list:
     cursor.execute("PRAGMA table_info(users)")
     columns = [column[1] for column in cursor.fetchall()]
     
-    # Construir la consulta según las columnas disponibles
-    if 'status' in columns and 'is_admin' in columns and 'rol' in columns:
-        cursor.execute("SELECT cedula, full_name, status, is_admin, rol FROM users")
-    elif 'status' in columns and 'is_admin' in columns:
-        cursor.execute("SELECT cedula, full_name, status, is_admin FROM users")
-    elif 'status' in columns:
-        cursor.execute("SELECT cedula, full_name, status FROM users")
-    else:
-        cursor.execute("SELECT cedula, full_name FROM users")
+    # Construir la consulta según las columnas disponibles, incluyendo usuarios eliminados
+    select_fields = ["cedula", "hashed_password", "full_name"]
+    field_index_map = {"cedula": 0, "hashed_password": 1, "full_name": 2}
+    index = 3
     
+    if 'status' in columns:
+        select_fields.append("status")
+        field_index_map["status"] = index
+        index += 1
+    
+    if 'is_admin' in columns:
+        select_fields.append("is_admin")
+        field_index_map["is_admin"] = index
+        index += 1
+    
+    if 'rol' in columns:
+        select_fields.append("rol")
+        field_index_map["rol"] = index
+        index += 1
+    
+    if 'is_deleted' in columns:
+        select_fields.append("is_deleted")
+        field_index_map["is_deleted"] = index
+    
+    query = f"SELECT {', '.join(select_fields)} FROM users WHERE cedula = ?"
+    cursor.execute(query, (cedula,))
+    
+    row = cursor.fetchone()
+    conn.close()
+    
+    if row:
+        user_dict = {
+            "cedula": row[0],
+            "hashed_password": row[1],
+            "full_name": row[2]
+        }
+        
+        # Agregar status si existe
+        if "status" in field_index_map:
+            user_dict["status"] = row[field_index_map["status"]] if row[field_index_map["status"]] else "aprobado"
+        else:
+            user_dict["status"] = "aprobado"
+        
+        # Agregar is_admin si existe
+        if "is_admin" in field_index_map:
+            user_dict["is_admin"] = bool(row[field_index_map["is_admin"]])
+        else:
+            user_dict["is_admin"] = (row[0] == "1234567890")
+        
+        # Agregar rol si existe
+        if "rol" in field_index_map:
+            user_dict["rol"] = row[field_index_map["rol"]] if row[field_index_map["rol"]] else "usuario"
+        else:
+            user_dict["rol"] = "admin" if row[0] == "1234567890" else "usuario"
+        
+        # Agregar is_deleted si existe
+        if "is_deleted" in field_index_map:
+            is_deleted_value = row[field_index_map["is_deleted"]]
+            if is_deleted_value is None:
+                user_dict["is_deleted"] = False
+            else:
+                if isinstance(is_deleted_value, bool):
+                    user_dict["is_deleted"] = is_deleted_value
+                elif isinstance(is_deleted_value, str):
+                    user_dict["is_deleted"] = is_deleted_value == "1" or is_deleted_value == "True"
+                else:
+                    user_dict["is_deleted"] = bool(int(is_deleted_value))
+        else:
+            user_dict["is_deleted"] = False
+        
+        return user_dict
+    return None
+
+
+def create_user(cedula: str, hashed_password: str, full_name: str, status: str = "pendiente", is_admin: bool = False, rol: str = "usuario", documento_path: Optional[str] = None):
+    """Crea un nuevo usuario en la base de datos"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    # Verificar si las columnas existen
+    cursor.execute("PRAGMA table_info(users)")
+    columns = [column[1] for column in cursor.fetchall()]
+    
+    # Construir la consulta dinámicamente según las columnas disponibles
+    base_fields = ["cedula", "hashed_password", "full_name", "status", "is_admin"]
+    base_values = [cedula, hashed_password, full_name, status, 1 if is_admin else 0]
+    
+    if 'rol' in columns:
+        base_fields.append("rol")
+        base_values.append(rol)
+    
+    if 'documento_path' in columns:
+        base_fields.append("documento_path")
+        base_values.append(documento_path)
+    
+    placeholders = ", ".join(["?"] * len(base_values))
+    fields_str = ", ".join(base_fields)
+    
+    cursor.execute(
+        f"INSERT INTO users ({fields_str}) VALUES ({placeholders})",
+        tuple(base_values)
+    )
+    
+    conn.commit()
+    conn.close()
+
+
+def get_all_users() -> list:
+    """Obtiene todos los usuarios (incluyendo eliminados para mostrar su estado)"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    # Verificar si las columnas existen
+    cursor.execute("PRAGMA table_info(users)")
+    columns = [column[1] for column in cursor.fetchall()]
+    
+    # Construir la consulta dinámicamente incluyendo todas las columnas disponibles
+    select_fields = ["cedula", "full_name"]
+    field_index_map = {"cedula": 0, "full_name": 1}
+    index = 2
+    
+    if 'status' in columns:
+        select_fields.append("status")
+        field_index_map["status"] = index
+        index += 1
+    
+    if 'is_admin' in columns:
+        select_fields.append("is_admin")
+        field_index_map["is_admin"] = index
+        index += 1
+    
+    if 'rol' in columns:
+        select_fields.append("rol")
+        field_index_map["rol"] = index
+        index += 1
+    
+    # Incluir documento_path si existe
+    has_documento_path_column = 'documento_path' in columns
+    if has_documento_path_column:
+        select_fields.append("documento_path")
+        field_index_map["documento_path"] = index
+        index += 1
+    
+    # Siempre incluir is_deleted si existe
+    has_is_deleted_column = 'is_deleted' in columns
+    if has_is_deleted_column:
+        select_fields.append("is_deleted")
+        field_index_map["is_deleted"] = index
+    
+    query = f"SELECT {', '.join(select_fields)} FROM users"
+    cursor.execute(query)
     rows = cursor.fetchall()
     conn.close()
     
@@ -248,22 +382,51 @@ def get_all_users() -> list:
         }
         
         # Agregar status si existe
-        if len(row) > 2 and 'status' in columns:
-            user_dict["status"] = row[2] if row[2] else "aprobado"
+        if "status" in field_index_map:
+            user_dict["status"] = row[field_index_map["status"]] if row[field_index_map["status"]] else "aprobado"
         else:
             user_dict["status"] = "aprobado"
         
         # Agregar is_admin si existe
-        if len(row) > 3 and 'is_admin' in columns:
-            user_dict["is_admin"] = bool(row[3])
+        if "is_admin" in field_index_map:
+            user_dict["is_admin"] = bool(row[field_index_map["is_admin"]])
         else:
             user_dict["is_admin"] = (row[0] == "1234567890")
         
         # Agregar rol si existe
-        if len(row) > 4 and 'rol' in columns:
-            user_dict["rol"] = row[4] if row[4] else "usuario"
+        if "rol" in field_index_map:
+            user_dict["rol"] = row[field_index_map["rol"]] if row[field_index_map["rol"]] else "usuario"
         else:
             user_dict["rol"] = "admin" if row[0] == "1234567890" else "usuario"
+        
+        # Agregar documento_path si existe
+        if has_documento_path_column and "documento_path" in field_index_map:
+            user_dict["documento_path"] = row[field_index_map["documento_path"]]
+        
+        # Agregar is_deleted SIEMPRE (si existe en BD usar el valor, sino False)
+        # En la BD: 0 = activo, 1 = eliminado
+        if has_is_deleted_column and "is_deleted" in field_index_map:
+            is_deleted_value = row[field_index_map["is_deleted"]]
+            # Convertir explícitamente: 0/None = False (activo), 1 = True (eliminado)
+            if is_deleted_value is None:
+                user_dict["is_deleted"] = False
+            else:
+                # Manejar diferentes tipos: int, str, bool
+                if isinstance(is_deleted_value, bool):
+                    user_dict["is_deleted"] = is_deleted_value
+                elif isinstance(is_deleted_value, str):
+                    # Si es string "0" o "1"
+                    user_dict["is_deleted"] = is_deleted_value == "1" or is_deleted_value == "True"
+                else:
+                    # Si es int o cualquier otro tipo numérico
+                    user_dict["is_deleted"] = bool(int(is_deleted_value))
+        else:
+            # Si la columna no existe, asumir que está activo (False)
+            user_dict["is_deleted"] = False
+        
+        # Asegurar que is_deleted siempre esté presente
+        if "is_deleted" not in user_dict:
+            user_dict["is_deleted"] = False
         
         result.append(user_dict)
     
@@ -282,11 +445,15 @@ def get_pending_users() -> list:
     # Construir la consulta dinámicamente, excluyendo usuarios eliminados
     deleted_clause = "AND (is_deleted = 0 OR is_deleted IS NULL)" if 'is_deleted' in columns else ""
     
+    # Incluir documento_path si existe
+    select_fields = ["cedula", "full_name"]
+    if 'documento_path' in columns:
+        select_fields.append("documento_path")
     if 'rol' in columns:
-        cursor.execute(f"SELECT cedula, full_name, rol FROM users WHERE status = 'pendiente' {deleted_clause}")
-    else:
-        cursor.execute(f"SELECT cedula, full_name FROM users WHERE status = 'pendiente' {deleted_clause}")
+        select_fields.append("rol")
     
+    query = f"SELECT {', '.join(select_fields)} FROM users WHERE status = 'pendiente' {deleted_clause}"
+    cursor.execute(query)
     rows = cursor.fetchall()
     conn.close()
     
@@ -296,8 +463,16 @@ def get_pending_users() -> list:
             "cedula": row[0],
             "full_name": row[1]
         }
-        if len(row) > 2 and 'rol' in columns:
-            user_dict["rol"] = row[2] if row[2] else "usuario"
+        # Agregar documento_path si existe
+        if 'documento_path' in columns:
+            doc_index = select_fields.index("documento_path")
+            if len(row) > doc_index:
+                user_dict["documento_path"] = row[doc_index]
+        # Agregar rol si existe
+        if 'rol' in columns:
+            rol_index = select_fields.index("rol")
+            if len(row) > rol_index:
+                user_dict["rol"] = row[rol_index] if row[rol_index] else "usuario"
         else:
             user_dict["rol"] = "usuario"
         result.append(user_dict)
@@ -386,7 +561,7 @@ def update_user_role(cedula: str, rol: str) -> bool:
     return rows_affected > 0
 
 
-def register_user(cedula: str, password: str, full_name: str, is_admin: bool = False, rol: str = "usuario"):
+def register_user(cedula: str, password: str, full_name: str, is_admin: bool = False, rol: str = "usuario", documento_path: Optional[str] = None):
     """Función helper para registrar un usuario (usada tanto por register como por init_admin_user)"""
     existing_user = get_user_by_cedula(cedula)
     if existing_user:
@@ -395,7 +570,7 @@ def register_user(cedula: str, password: str, full_name: str, is_admin: bool = F
     hashed_password = get_password_hash(password)
     # Los admins se crean aprobados, los usuarios regulares quedan pendientes
     status = "aprobado" if is_admin else "pendiente"
-    create_user(cedula, hashed_password, full_name, status, is_admin, rol)
+    create_user(cedula, hashed_password, full_name, status, is_admin, rol, documento_path)
     return True
 
 
@@ -582,9 +757,13 @@ def get_solicitudes_by_user(cedula: str) -> list:
 
 
 def generar_codigo_acceso() -> str:
-    """Genera un código único de acceso"""
-    # Generar un código alfanumérico de 8 caracteres
-    return secrets.token_urlsafe(6).upper().replace('-', '').replace('_', '')[:8]
+    """Genera un código único de acceso de 4 dígitos numéricos"""
+    # Generar un código numérico de 4 dígitos (1000-9999)
+    # Usar randbelow para generar un número entre 0 y 8999, luego sumar 1000
+    codigo = secrets.randbelow(9000) + 1000
+    # Asegurar que siempre tenga exactamente 4 dígitos
+    codigo_str = f"{codigo:04d}"
+    return codigo_str
 
 
 def validar_solicitud(solicitud_id: int, cedula_validador: str, estado: str, observaciones: Optional[str] = None) -> Optional[str]:
@@ -594,10 +773,32 @@ def validar_solicitud(solicitud_id: int, cedula_validador: str, estado: str, obs
     
     conn = get_db_connection()
     cursor = conn.cursor()
+    
+    # Obtener información de la solicitud antes de actualizarla
+    cursor.execute("SELECT cedula_solicitante, observaciones FROM solicitudes WHERE id = ?", (solicitud_id,))
+    solicitud_info = cursor.fetchone()
+    
+    if not solicitud_info:
+        conn.close()
+        return None
+    
+    cedula_solicitante = solicitud_info[0]
+    observaciones_originales = solicitud_info[1] or ""
+    
+    # Verificar si es una solicitud de reactivación
+    es_reactivacion = "reactivación" in observaciones_originales.lower() or "reactivacion" in observaciones_originales.lower()
+    
     fecha_validacion = datetime.now().isoformat()
     
     codigo_acceso = None
     if estado == "aprobada":
+        # Si es una solicitud de reactivación, reactivar al usuario
+        if es_reactivacion:
+            cursor.execute("PRAGMA table_info(users)")
+            columns = [column[1] for column in cursor.fetchall()]
+            if 'is_deleted' in columns:
+                cursor.execute("UPDATE users SET is_deleted = 0 WHERE cedula = ?", (cedula_solicitante,))
+        
         # Generar código único
         codigo_acceso = generar_codigo_acceso()
         # Verificar que el código no exista (muy poco probable pero por seguridad)
@@ -608,23 +809,20 @@ def validar_solicitud(solicitud_id: int, cedula_validador: str, estado: str, obs
             codigo_acceso = generar_codigo_acceso()
         
         fecha_generacion_codigo = datetime.now().isoformat()
+        # Usar observaciones proporcionadas o mantener las originales
+        observaciones_finales = observaciones if observaciones else observaciones_originales
         cursor.execute("""
             UPDATE solicitudes 
             SET estado = ?, cedula_validador = ?, fecha_validacion = ?, observaciones = ?, codigo_acceso = ?, fecha_generacion_codigo = ?
             WHERE id = ? AND estado = 'pendiente'
-        """, (estado, cedula_validador, fecha_validacion, observaciones, codigo_acceso, fecha_generacion_codigo, solicitud_id))
-        # Debug: verificar que se actualizó correctamente
-        cursor.execute("SELECT codigo_acceso FROM solicitudes WHERE id = ?", (solicitud_id,))
-        codigo_verificado = cursor.fetchone()
-        print(f"=== CÓDIGO GENERADO PARA SOLICITUD {solicitud_id} ===")
-        print(f"Código guardado en BD: {codigo_verificado[0] if codigo_verificado else 'None'}")
-        print(f"Fecha de generación: {fecha_generacion_codigo}")
+        """, (estado, cedula_validador, fecha_validacion, observaciones_finales, codigo_acceso, fecha_generacion_codigo, solicitud_id))
     else:
+        observaciones_finales = observaciones if observaciones else observaciones_originales
         cursor.execute("""
             UPDATE solicitudes 
             SET estado = ?, cedula_validador = ?, fecha_validacion = ?, observaciones = ?
             WHERE id = ? AND estado = 'pendiente'
-        """, (estado, cedula_validador, fecha_validacion, observaciones, solicitud_id))
+        """, (estado, cedula_validador, fecha_validacion, observaciones_finales, solicitud_id))
     
     rows_affected = cursor.rowcount
     conn.commit()
@@ -819,27 +1017,91 @@ def read_root():
 
 @app.options("/register")
 @app.options("/login")
-async def options_handler():
+async def options_handler(request: StarletteRequest):
     """Maneja las peticiones OPTIONS para CORS"""
-    return Response(status_code=200)
+    origin = request.headers.get("origin")
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": origin if origin else "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept",
+            "Access-Control-Allow-Credentials": "true",
+        }
+    )
 
 
 @app.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def register(user: UserRegister):
+async def register(
+    cedula: str = Form(...),
+    password: str = Form(...),
+    full_name: str = Form(...),
+    documento: UploadFile = File(...)
+):
     """Registra un nuevo usuario (queda pendiente hasta aprobación del admin)"""
-    if not register_user(user.cedula, user.password, user.full_name, is_admin=False):
+    try:
+        # Validar que el archivo tenga nombre
+        if not documento.filename:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Debe seleccionar un archivo"
+            )
+        
+        # Validar tipo de archivo
+        allowed_extensions = {'.jpg', '.jpeg', '.png', '.pdf'}
+        file_ext = os.path.splitext(documento.filename)[1].lower()
+        if file_ext not in allowed_extensions:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tipo de archivo no permitido. Solo se aceptan: JPG, JPEG, PNG, PDF"
+            )
+        
+        # Validar tamaño del archivo (máximo 5MB)
+        contenido = await documento.read()
+        if len(contenido) > 5 * 1024 * 1024:  # 5MB
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El archivo es demasiado grande. Tamaño máximo: 5MB"
+            )
+        
+        # Guardar el archivo
+        file_ext = file_ext or '.jpg'  # Por defecto .jpg si no tiene extensión
+        filename = f"{cedula}_{uuid.uuid4().hex[:8]}{file_ext}"
+        file_path = os.path.join(UPLOAD_DIR, filename)
+        
+        # Asegurar que el directorio existe
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        
+        with open(file_path, "wb") as buffer:
+            buffer.write(contenido)
+        
+        documento_path = file_path
+        
+        if not register_user(cedula, password, full_name, is_admin=False, documento_path=documento_path):
+            # Si falla el registro, eliminar el archivo subido
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="La cédula ya está registrada"
+            )
+        
+        return UserResponse(cedula=cedula, full_name=full_name, status="pendiente")
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error en registro: {str(e)}")
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La cédula ya está registrada"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error al procesar el registro: {str(e)}"
         )
-    
-    return UserResponse(cedula=user.cedula, full_name=user.full_name, status="pendiente")
 
 
 @app.post("/login", response_model=Token)
 def login(user_credentials: UserLogin):
     """Autentica un usuario y devuelve un token JWT (solo usuarios aprobados)"""
-    user = get_user_by_cedula(user_credentials.cedula)
+    # Obtener usuario incluyendo eliminados para verificar credenciales
+    user = get_user_by_cedula_including_deleted(user_credentials.cedula)
     
     if not user:
         raise HTTPException(
@@ -853,6 +1115,22 @@ def login(user_credentials: UserLogin):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Cédula o contraseña incorrectos",
             headers={"WWW-Authenticate": "Bearer"},
+        )
+    
+    # Verificar si el usuario está eliminado
+    is_deleted = user.get("is_deleted", False)
+    if is_deleted == True or is_deleted == 1 or is_deleted == "1" or is_deleted == "true":
+        # Crear solicitud de activación
+        observaciones = f"Solicitud de reactivación de cuenta para el usuario {user['full_name']} (Cédula: {user['cedula']})"
+        try:
+            create_solicitud(user["cedula"], observaciones)
+        except Exception as e:
+            # Si falla crear la solicitud, continuar con el mensaje de error
+            pass
+        
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tu cuenta ha sido desactivada. Se ha creado una solicitud de reactivación que será revisada por un administrador."
         )
     
     # Verificar que el usuario esté aprobado
@@ -938,6 +1216,12 @@ def update_user_role_endpoint(role_data: UpdateUserRole, admin: dict = Depends(g
 def list_users(current_user: dict = Depends(get_current_user)):
     """Lista todos los usuarios (requiere autenticación)"""
     users = get_all_users()
+    # Asegurar que is_deleted esté presente y sea un booleano explícito
+    for user in users:
+        if "is_deleted" not in user:
+            user["is_deleted"] = False
+        user["is_deleted"] = bool(user.get("is_deleted", False))
+    
     return {"users": users}
 
 
@@ -946,6 +1230,54 @@ def list_pending_users(admin: dict = Depends(get_current_admin)):
     """Lista todos los usuarios pendientes de aprobación (solo admin)"""
     pending_users = get_pending_users()
     return {"users": pending_users}
+
+
+@app.get("/users/documento/{cedula}")
+def get_documento_usuario(cedula: str, admin: dict = Depends(get_current_admin)):
+    """Obtiene el documento de un usuario (solo admin)"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    # Verificar si la columna documento_path existe
+    cursor.execute("PRAGMA table_info(users)")
+    columns = [column[1] for column in cursor.fetchall()]
+    
+    if 'documento_path' not in columns:
+        conn.close()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Documento no encontrado"
+        )
+    
+    cursor.execute("SELECT documento_path FROM users WHERE cedula = ?", (cedula,))
+    row = cursor.fetchone()
+    conn.close()
+    
+    if not row or not row[0]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Documento no encontrado para este usuario"
+        )
+    
+    documento_path = row[0]
+    
+    if not os.path.exists(documento_path):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="El archivo del documento no existe en el servidor"
+        )
+    
+    # Determinar el tipo de contenido según la extensión
+    file_ext = os.path.splitext(documento_path)[1].lower()
+    media_type = "application/pdf" if file_ext == ".pdf" else "image/jpeg"
+    if file_ext == ".png":
+        media_type = "image/png"
+    
+    return FileResponse(
+        documento_path,
+        media_type=media_type,
+        filename=os.path.basename(documento_path)
+    )
 
 
 @app.post("/users/approve", response_model=UserResponse)
@@ -961,24 +1293,69 @@ def approve_user_endpoint(approve_data: ApproveUser, admin: dict = Depends(get_c
     return UserResponse(cedula=user["cedula"], full_name=user["full_name"], status=user["status"])
 
 
+@app.options("/users")
+def options_users_delete():
+    """Maneja las peticiones OPTIONS para DELETE /users"""
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Credentials": "true",
+        }
+    )
+
 @app.delete("/users", response_model=UserResponse)
-def delete_user_endpoint(delete_data: DeleteUser, admin: dict = Depends(get_current_admin)):
+def delete_user_endpoint(cedula: str = Query(..., description="Cédula del usuario a eliminar"), admin: dict = Depends(get_current_admin)):
     """Elimina lógicamente un usuario (solo admin)"""
     # No permitir eliminar el admin principal
-    if delete_data.cedula == "1234567890":
+    if cedula == "1234567890":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No se puede eliminar el administrador principal"
         )
     
-    user = get_user_by_cedula(delete_data.cedula)
-    if not user:
+    # Buscar el usuario sin excluir los eliminados para verificar si existe
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    # Verificar si la columna is_deleted existe
+    cursor.execute("PRAGMA table_info(users)")
+    columns = [column[1] for column in cursor.fetchall()]
+    
+    # Buscar el usuario (incluyendo eliminados)
+    cursor.execute("SELECT cedula, full_name, status FROM users WHERE cedula = ?", (cedula,))
+    row = cursor.fetchone()
+    
+    if not row:
+        conn.close()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Usuario no encontrado"
         )
     
-    if not delete_user_logical(delete_data.cedula):
+    # Verificar si ya está eliminado
+    if 'is_deleted' in columns:
+        cursor.execute("SELECT is_deleted FROM users WHERE cedula = ?", (cedula,))
+        deleted_row = cursor.fetchone()
+        if deleted_row and deleted_row[0] == 1:
+            conn.close()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El usuario ya está eliminado"
+            )
+    
+    # Obtener información del usuario antes de eliminarlo
+    user = {
+        "cedula": row[0],
+        "full_name": row[1],
+        "status": row[2] if len(row) > 2 and row[2] else "aprobado"
+    }
+    
+    conn.close()
+    
+    if not delete_user_logical(cedula):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Error al eliminar el usuario"
@@ -1010,10 +1387,6 @@ def crear_solicitud(solicitud: SolicitudIngreso, current_user: dict = Depends(ge
 def mis_solicitudes(current_user: dict = Depends(get_current_user)):
     """Obtiene las solicitudes del usuario actual"""
     solicitudes = get_solicitudes_by_user(current_user["cedula"])
-    # Debug: imprimir las solicitudes para verificar
-    print(f"=== SOLICITUDES DEL USUARIO {current_user['cedula']} ===")
-    for s in solicitudes:
-        print(f"Solicitud {s.get('id')}: estado={s.get('estado')}, codigo_acceso={s.get('codigo_acceso')}, codigo_usado={s.get('codigo_usado')}")
     return {"solicitudes": solicitudes}
 
 
