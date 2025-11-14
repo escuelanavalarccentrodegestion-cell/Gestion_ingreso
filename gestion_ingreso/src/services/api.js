@@ -1,4 +1,4 @@
-const API_URL = 'http://localhost:8000';
+const API_URL = 'http://64.227.83.65:8000';
 
 export const api = {
   async login(cedula, password) {

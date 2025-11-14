@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { api, authStorage } from '../services/api';
 import './Dashboard.css';
 
-const API_URL = 'http://localhost:8000';
+const API_URL = 'http://64.227.83.65:8000';
 
 function Dashboard({ user, token, onLogout }) {
   const [users, setUsers] = useState([]);
@@ -106,7 +106,7 @@ function Dashboard({ user, token, onLogout }) {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch('http://localhost:8000/users', {
+      const response = await fetch('http://64.227.83.65:8000/users', {
         headers: {
           'Authorization': `Bearer ${token}`,
         },
